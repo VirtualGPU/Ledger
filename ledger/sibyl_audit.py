@@ -28,6 +28,7 @@ import sys
 
 from ledger import analyze as A
 from ledger import ascend_import as AI
+from ledger import sampling
 
 _COLLECTIVE_OPS = {"REDUCE", "GATHER", "SCATTER", "ALLTOALL", "ALLREDUCE", "ALLGATHER", "REDUCE_SCATTER"}
 _EVENT_OPS = {"RECORD", "WAIT", "RESET", "EVENT_RECORD", "EVENT_WAIT", "EVENT_RESET"}
@@ -585,6 +586,48 @@ def export_ledger_capture(
         f.write("\n")
 
 
+def _find_profile_json(pack_dir, explicit=None):
+    """Locate an explicit or co-located Sibyl recorded deployment profile JSON."""
+    if explicit:
+        return explicit
+    for candidate in (
+        os.path.join(pack_dir, "profile.json"),
+        os.path.join(os.path.dirname(os.path.abspath(pack_dir)), "profile.json"),
+    ):
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and "sampling_policy" in data:
+                    return candidate
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def _audit_sampling(pack_dir, step_plan, profile_path=None):
+    """Inspect step sampling kernels and optional Sibyl deployment profile for temp=0 traps."""
+    greedy_kernels = sorted({k["name"] for k in step_plan["kernels"] if sampling.classify_kernel(k["name"]) == "greedy"})
+    stochastic_kernels = sorted({k["name"] for k in step_plan["kernels"] if sampling.classify_kernel(k["name"]) == "stochastic"})
+    resolved = _find_profile_json(pack_dir, explicit=profile_path)
+    profile_audit = sampling.audit_sampling_profile(resolved) if resolved else None
+    issues = list(profile_audit["issues"]) if profile_audit else []
+    if profile_audit and not issues and greedy_kernels and not stochastic_kernels:
+        pol = profile_audit["policy"]
+        if pol["sampling_default_temperature"] > 0 or pol["sampling_thinking_temperature"] > 0:
+            issues.append(
+                f"step plan only contains greedy sampling kernel(s) ({', '.join(greedy_kernels)}) while "
+                "profile expects positive temperature"
+            )
+    return {
+        "profile_path": resolved,
+        "profile_policy": profile_audit["policy"] if profile_audit else None,
+        "greedy_kernels": greedy_kernels,
+        "stochastic_kernels": stochastic_kernels,
+        "issues": issues,
+    }
+
+
 def audit_pack(
     pack_dir,
     msprof_source=None,
@@ -593,6 +636,7 @@ def audit_pack(
     sms=24,
     default_dtype="",
     tokens=0,
+    profile_path=None,
 ):
     """Run full liveness and redundancy accounting on a Sibyl recorded rank directory."""
     mem_path = os.path.join(pack_dir, "omni_memory.plan")
@@ -744,6 +788,7 @@ def audit_pack(
 
     copy_dirs = Counter(_COPY_DIR_NAME.get(c["direction"], str(c["direction"])) for c in step_plan["copies"])
     event_audit = _check_events(step_plan)
+    sampling_audit = _audit_sampling(pack_dir, step_plan, profile_path=profile_path)
 
     return {
         "pack_dir": pack_dir,
@@ -814,6 +859,7 @@ def audit_pack(
             "comm_ms": round(sum(o["end"] - o["start"] for o in comm_ops) / 1e6, 3),
             "time_breakdown": _summarize_time_ledger(compute_ops, comm_ops),
         },
+        "sampling": sampling_audit,
     }
 
 
@@ -880,8 +926,32 @@ def format_markdown(summary):
         for kind, cnt in sorted(s["glue_ops"].items(), key=lambda kv: (-s["glue_ms"].get(kv[0], 0.0), -kv[1])):
             lines.append(f"| `{kind}` | {cnt} | {s['glue_ms'].get(kind, 0.0):.3f} |")
 
+    sa = summary.get("sampling") or {}
+    if sa.get("profile_path") or sa.get("greedy_kernels") or sa.get("stochastic_kernels") or sa.get("issues"):
+        lines += ["", "## Sampling Audit", ""]
+        if sa.get("profile_path"):
+            pol = sa.get("profile_policy") or {}
+            lines.append(
+                f"- Profile: `{sa['profile_path']}` "
+                f"(default_temp={pol.get('sampling_default_temperature')}, "
+                f"thinking_temp={pol.get('sampling_thinking_temperature')})"
+            )
+        if sa.get("greedy_kernels"):
+            lines.append(f"- Greedy kernels in step plan: {', '.join(f'`{k}`' for k in sa['greedy_kernels'])}")
+        if sa.get("stochastic_kernels"):
+            lines.append(f"- Stochastic kernels in step plan: {', '.join(f'`{k}`' for k in sa['stochastic_kernels'])}")
+        if sa.get("issues"):
+            for issue in sa["issues"]:
+                lines.append(f"- **Issue**: {issue}")
+        else:
+            lines.append("- No sampling policy issues found.")
+
     lines.append("")
     return "\n".join(lines)
+
+
+def has_sampling_issues(summary):
+    return bool((summary.get("sampling") or {}).get("issues"))
 
 
 def has_redundancy(summary):
@@ -911,7 +981,9 @@ def main():
     ap.add_argument("--sms", type=int, default=24, help="AI Core count for exported run.json (default: 24)")
     ap.add_argument("--default-dtype", default="", help="Fallback dtype for weight regions (e.g. bfloat16, int8, float32)")
     ap.add_argument("--tokens", type=int, default=0, help="Active tokens per step (written as prefill in run.json for compute roofline)")
+    ap.add_argument("--profile", default=None, help="Optional Sibyl deployment profile.json to audit sampling_policy")
     ap.add_argument("--fail-on-unused", action="store_true", help="Exit 1 if any dead memory regions or unused declarations are found")
+    ap.add_argument("--fail-on-sampling", action="store_true", help="Exit 1 if any sampling policy issues (e.g. temp=0 defaults) are found")
     args = ap.parse_args()
 
     summary = audit_pack(
@@ -922,6 +994,7 @@ def main():
         sms=args.sms,
         default_dtype=args.default_dtype,
         tokens=args.tokens,
+        profile_path=args.profile,
     )
     report = format_markdown(summary)
     if args.out:
@@ -935,7 +1008,7 @@ def main():
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
             f.write("\n")
-    if args.fail_on_unused and has_redundancy(summary):
+    if (args.fail_on_unused and has_redundancy(summary)) or (args.fail_on_sampling and has_sampling_issues(summary)):
         raise SystemExit(1)
 
 

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Sampling-path and `temperature=0` diagnostics (`ledger/sampling.py`): `ledger analyze` adds a
+  `## Sampling` section and flags silent `temp=0` fallback (configured `temperature > 0` with only
+  greedy sampling kernels), logits-sized `DtoH` host-fallback sampling after `lm_head`, and greedy
+  `temperature=0` decode runs; `ledger diff` warns on greedy vs. stochastic or temperature
+  mismatches between runs; `ledger sibyl-audit` audits Sibyl `profile.json` `sampling_policy` for
+  zero default/thinking temperatures (`--profile`, `--fail-on-sampling`); `ledger profile`,
+  `examples/vllm_decode.py`, and `ledger ascend-import` accept and record `--temperature` /
+  `--top-p` in `run.json`.
 - Multi-GPU `vllm serve` captures (tensor and pipeline parallelism): `ledger report` writes one report
   per GPU worker under `pid-<pid>/`, and the analysis refuses to merge the records of several
   processes into one set of books. Step markers of pipeline ticks without a forward pass are folded

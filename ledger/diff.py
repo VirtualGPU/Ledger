@@ -19,6 +19,7 @@ import statistics
 from collections import defaultdict
 
 from ledger import analyze as A
+from ledger import sampling
 from ledger.steps import load_steps
 
 
@@ -35,7 +36,8 @@ def groups(capture, ceiling):
         what = A.group_name(r["weights"][0]["name"]) if r["weight_bytes"] >= 1 << 20 else ""
         out[(r["name"], r["grid"], what)].append(r["us"])
     _, busy = A.busy_and_gaps(rows)
-    return out, steps, busy / steps / 1e6, run
+    samp = sampling.inspect_capture(capture, rows, run, steps)
+    return out, steps, busy / steps / 1e6, run, samp
 
 
 def weighted_median(pairs):
@@ -85,8 +87,8 @@ def check_gate(busy_a, busy_b, group_deltas, pretty, variants, fail_above, fail_
 
 
 def report(a, b, ceiling, min_ms, tolerance, out, fail_above=None, fail_min_ms=0.5):
-    ga, sa, busy_a, run_a = groups(a, ceiling)
-    gb, sb, busy_b, run_b = groups(b, ceiling)
+    ga, sa, busy_a, run_a, samp_a = groups(a, ceiling)
+    gb, sb, busy_b, run_b, samp_b = groups(b, ceiling)
     pretty = A.demangle([k[0] for k in set(ga) | set(gb)])
     per = lambda us, s: sum(us) / s / 1e3  # noqa: E731  ms per step
     # A kernel whose template arguments changed (a state dtype, say) keeps its short name: pair groups
@@ -120,6 +122,9 @@ def report(a, b, ceiling, min_ms, tolerance, out, fail_above=None, fail_min_ms=0
     same = tokens_equal(a, b)
     if same is not None:
         emit(f"Generated tokens: {'identical' if same else 'different'}.\n")
+    mismatch = sampling.compare_sampling(samp_a, samp_b)
+    if mismatch:
+        emit(f"{mismatch}\n")
 
     changed = []
     group_deltas = []

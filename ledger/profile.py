@@ -164,6 +164,9 @@ def profile_options(args):
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--prompt-tokens", type=int, default=0)
     parser.add_argument("--prefill", type=int, default=0)
+    parser.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (0 = greedy)")
+    parser.add_argument("--top-p", type=float, default=1.0, help="nucleus sampling top_p")
+    parser.add_argument("--seed", type=int, default=0, help="sampling RNG seed")
     parser.add_argument("--out", type=Path, default=Path("ledger-out"),
                         help="new or empty capture directory (default: %(default)s)")
     split = args.index("--") if "--" in args else len(args)
@@ -173,6 +176,8 @@ def profile_options(args):
         parser.error("pass vLLM arguments after --")
     if opts.steps < 1 or opts.batch < 1 or opts.prompt_tokens < 0 or opts.prefill < 0:
         parser.error("--steps and --batch must be positive, and token counts must be nonnegative")
+    if opts.temperature < 0 or not (0 < opts.top_p <= 1.0):
+        parser.error("--temperature must be non-negative and --top-p must be in (0, 1]")
     return opts, vllm_args
 
 
@@ -182,7 +187,9 @@ def capture(opts, vllm_args, library, out):
     env["LD_PRELOAD"] = ":".join(filter(None, (str(library), env.get("LD_PRELOAD"))))
     runner = ceilings.source_dir("examples") / "vllm_decode.py"
     command = [sys.executable, "-u", runner, "--steps", str(opts.steps), "--batch", str(opts.batch),
-               "--prompt-tokens", str(opts.prompt_tokens), "--prefill", str(opts.prefill), "--", *vllm_args]
+               "--prompt-tokens", str(opts.prompt_tokens), "--prefill", str(opts.prefill),
+               "--temperature", str(opts.temperature), "--top-p", str(opts.top_p), "--seed", str(opts.seed),
+               "--", *vllm_args]
     log = out / "vllm.log"
     print(f"Capturing vLLM output in {log}", flush=True)
     try:

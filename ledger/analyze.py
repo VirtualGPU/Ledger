@@ -38,6 +38,8 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
+from ledger import sampling
+
 
 def read_jsonl(pattern):
     for path in sorted(glob.glob(pattern)):
@@ -571,6 +573,9 @@ def report(capture, ceiling, steps, out, peaks=None, sms=None):
              + ", ".join(f"`{n}` ×{c / steps:.1f}/step" for n, c in gathered.most_common(5)) + "\n")
 
     collectives(rows, steps, pretty, emit)
+    sampling_info = sampling.inspect_capture(capture, rows, run, steps, pretty)
+    findings.extend(sampling_info["findings"])
+    sampling.format_section(sampling_info, pretty, emit)
     if sms:
         for alone_ms, name, grid, gbps in underfilled(rows, steps, sms, pretty, emit):
             # A launch streaming near the ceiling loses little to idle SMs; otherwise count their share.
@@ -585,11 +590,14 @@ def report(capture, ceiling, steps, out, peaks=None, sms=None):
     notes = [text for ms, text in findings if ms == 0]
     top = sorted((f for f in findings if f[0] > 0), key=lambda x: -x[0])[:5]
     summary = ["## Findings\n"]
-    if top:
+    if top or notes:
         summary += [f"- **{ms:.2f} ms per step**: {text}" for ms, text in top]
         summary += [f"- {text}" for text in notes]
-        summary.append("\nEach is the time the item costs against its reference, an upper bound on what fixing it "
-                       "saves; the section named in parentheses has the details.\n")
+        if top:
+            summary.append("\nEach is the time the item costs against its reference, an upper bound on what fixing it "
+                           "saves; the section named in parentheses has the details.\n")
+        else:
+            summary.append("")
     else:
         summary.append("Nothing above 0.5 ms per step.\n")
     lines[findings_at:findings_at] = summary
