@@ -62,7 +62,7 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough (including
 | `ledger build` | Compile `capture/libledger.so` (and with `--access`, the Compute Sanitizer tracer) against the local CUDA toolkit. |
 | `ledger ceilings` | Measure and cache GPU DRAM read bandwidth (`bench/bwtest.cu`) and GEMM TFLOP/s (`bench/flops.py`), or take them from a [VirtualGPU](https://github.com/VirtualGPU/VirtualGPU) profile with `--from-profile` when the GPU is not at hand. |
 | `ledger profile` | Capture a vLLM run under CUPTI and write `<out>/report.md` (`analyze` + `steps`) and `<out>/trace.json`. |
-| `ledger report` | Re-generate the combined `analyze` + `steps` Markdown report from an existing capture directory. |
+| `ledger report` | Re-generate the combined `analyze` + `steps` Markdown report from an existing capture directory (one per process when the capture holds several GPU workers). |
 | `ledger analyze` | Per-launch bandwidth, compute floor, same-kernel/same-shape splits, repeated reads, underfilled grids, and top `## Findings`. |
 | `ledger steps` | Step-to-step cycle split (GPU busy, intra-step idle, host idle), speculative yield, KV-cache attention bandwidth, and SM clocks. |
 | `ledger diff` | Compare two captures launch group by launch group past run-to-run clock/power-cap drift, plus token equality and `--fail-above` CI gating ([example workflow](docs/ci-diff-gate.yml)). |
@@ -106,7 +106,11 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough (including
   step, the same GPU busy time).
 - NVML power readings on GB10 are not usable as GPU power (a few watts under full load); the SM
   clock and temperature are.
-- Tested on NVIDIA GB10 (sm_121) with vLLM 0.31, 0.34 and main.
+- Tested on NVIDIA GB10 (sm_121) with vLLM 0.31, 0.34 and main, and on six RTX 5090 (sm_120) under
+  `vllm serve` 0.32 with tensor and pipeline parallelism.
+- A capture of several GPU workers gets one report per worker (`ledger report` writes
+  `pid-<pid>/report.md`): each has its own address space and its own GPU. Collectives are listed with
+  the time the GPU did nothing but wait in them; whose work they waited for is not resolved.
 - Copy addresses are decoded for linear copies (`cudaMemcpy[Async]`, `cuMemcpy[Async]`,
   `cuMemcpy{HtoD,DtoH,DtoD}[Async]` and their per-thread-stream variants) and for memcpy nodes of
   graphs. 2D/3D, peer and symbol copies are timed and counted but not attributed to a region.
@@ -122,7 +126,7 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough (including
 
 ## Next
 
-- Multi-GPU: account for collectives.
+- Multi-GPU: one set of books across the workers, charging a collective's wait to the rank it waited for.
 
 ## License
 

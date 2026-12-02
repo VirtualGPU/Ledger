@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import redirect_stdout
 import fcntl
 from hashlib import sha256
+import importlib.util
 from io import StringIO
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import shutil
 import subprocess
 import sys
 
-from ledger import ceilings, perfetto
+from ledger import analyze, ceilings, perfetto
 from ledger.cli import call_main, report_ceilings
 
 CAPTURE_SOURCES = ("Makefile", "ledger_cupti.cc")
@@ -30,8 +31,17 @@ def _find_first(env_name, candidates, filename_glob):
     return None
 
 
+def _wheel_dirs(leaf):
+    """`include` or `lib` directories of pip-installed NVIDIA wheels (nvidia/cu13, nvidia/cuda_cupti, ...).
+    An image built around a wheel-installed torch often has nvcc but no CUPTI in its toolkit."""
+    spec = importlib.util.find_spec("nvidia")
+    roots = list(spec.submodule_search_locations or ()) if spec else []
+    return [directory for root in roots for directory in sorted(Path(root).glob(f"*/{leaf}"))]
+
+
 def _check_build_prereqs(group, cuda_root):
-    """Fail early with an actionable message if make, C++ compiler, CUPTI, or Sanitizer is missing."""
+    """Fail early with an actionable message if make, C++ compiler, CUPTI, or Sanitizer is missing.
+    Returns the make variables for what was found outside the toolkit's own layout."""
     if not shutil.which("make"):
         raise SystemExit("ledger: cannot find 'make' on PATH. Install GNU make to build Ledger.")
     cxx = os.getenv("CXX") or "c++"
@@ -39,18 +49,23 @@ def _check_build_prereqs(group, cuda_root):
         raise SystemExit(f"ledger: cannot find C++ compiler '{cxx}'. Install g++ or set CXX=<compiler>.")
 
     if group == "capture":
-        inc_candidates = [cuda_root / "extras/CUPTI/include", *sorted(cuda_root.glob("targets/*/include"))]
-        if not _find_first("CUPTI_INC", inc_candidates, "cupti.h"):
+        inc_candidates = [cuda_root / "extras/CUPTI/include", *sorted(cuda_root.glob("targets/*/include")),
+                          *_wheel_dirs("include")]
+        inc = _find_first("CUPTI_INC", inc_candidates, "cupti.h")
+        if not inc:
             raise SystemExit(
-                f"ledger: cannot find CUPTI headers (cupti.h) under {cuda_root}. "
+                f"ledger: cannot find CUPTI headers (cupti.h) under {cuda_root} or in the nvidia wheels. "
                 "Install the CUDA CUPTI development package or set CUPTI_INC=<dir>."
             )
-        lib_candidates = [cuda_root / "extras/CUPTI/lib64", *sorted(cuda_root.glob("targets/*/lib"))]
-        if not _find_first("CUPTI_LIB", lib_candidates, "libcupti.so*"):
+        lib_candidates = [cuda_root / "extras/CUPTI/lib64", *sorted(cuda_root.glob("targets/*/lib")),
+                          *_wheel_dirs("lib")]
+        lib = _find_first("CUPTI_LIB", lib_candidates, "libcupti.so*")
+        if not lib:
             raise SystemExit(
-                f"ledger: cannot find CUPTI libraries (libcupti.so) under {cuda_root}. "
+                f"ledger: cannot find CUPTI libraries (libcupti.so) under {cuda_root} or in the nvidia wheels. "
                 "Install the CUDA CUPTI package or set CUPTI_LIB=<dir>."
             )
+        return (f"CUPTI_INC={inc}", f"CUPTI_LIB={lib}")
     elif group == "access":
         san = Path(os.getenv("SANITIZER") or (cuda_root / "compute-sanitizer")).expanduser()
         if not (san / "include/sanitizer.h").is_file() or not any(san.glob("libsanitizer-public.so*")):
@@ -58,6 +73,7 @@ def _check_build_prereqs(group, cuda_root):
                 f"ledger: cannot find Compute Sanitizer headers/libraries under {san}. "
                 "Install CUDA Compute Sanitizer or set SANITIZER=<dir>."
             )
+    return ()
 
 
 def _format_build_failure(group, cuda_root, result):
@@ -67,6 +83,8 @@ def _format_build_failure(group, cuda_root, result):
         ("cupti.h", "missing CUPTI headers; set CUPTI_INC=<dir> or CUDA_HOME=<cuda>"),
         ("-lcupti", "missing libcupti; set CUPTI_LIB=<dir> or CUDA_HOME=<cuda>"),
         ("-lcuda", "missing CUDA driver library (libcuda); check LIBRARY_PATH or driver stubs"),
+        ("libcuda.so.1", "missing CUDA driver library (libcuda.so.1); build where the driver is visible, "
+                         "or set CUDA_SO=<file> or LIBRARY_PATH"),
         ("sanitizer.h", "missing Compute Sanitizer headers; set SANITIZER=<dir>"),
         ("-lsanitizer-public", "missing Compute Sanitizer library; set SANITIZER=<dir>"),
     ]
@@ -83,7 +101,7 @@ def _format_build_failure(group, cuda_root, result):
 def build_library(group, sources, targets, compiler, *flags):
     """Build once for these sources and CUDA toolkit, publishing only complete targets."""
     cuda_root = compiler.parents[1]
-    _check_build_prereqs(group, cuda_root)
+    flags = (*flags, *_check_build_prereqs(group, cuda_root))
     source = ceilings.source_dir(group)
     inputs = [(name, (source / name).read_bytes()) for name in sources]
     config = (str(compiler), compiler.stat().st_mtime_ns, flags, [os.getenv(name) for name in BUILD_VARIABLES])
@@ -178,6 +196,29 @@ def capture(opts, vllm_args, library, out):
         raise SystemExit(f"ledger: vLLM exited with status {result.returncode}. Log: {log}\n{tail}")
 
 
+def split_processes(capture_dir):
+    """A capture of several GPU workers, one directory per process: pid-<pid>/ with links to that
+    process's files and to the files they share (run.json). Empty for a capture of one process."""
+    pids = analyze.processes(str(capture_dir))
+    if len(pids) < 2:
+        return []
+    owned = {pid: [path for path in capture_dir.iterdir() if path.is_file() and path.stem.endswith(f"-{pid}")]
+             for pid in pids}
+    claimed = {path for paths in owned.values() for path in paths}
+    shared = [path for path in capture_dir.iterdir()
+              if path.is_file() and path.suffix in (".json", ".jsonl") and path not in claimed]
+    parts = []
+    for pid in pids:
+        part = capture_dir / f"pid-{pid}"
+        part.mkdir(exist_ok=True)
+        for path in (*owned[pid], *shared):
+            link = part / path.name
+            if not link.exists():
+                link.symlink_to(Path("..") / path.name)
+        parts.append(part)
+    return parts
+
+
 def write_report(capture_dir, report, bandwidth, peaks):
     """Combine the launch analysis and step breakdown in one Markdown report."""
     common = [str(capture_dir), "--ceiling-gbps", str(bandwidth)]
@@ -199,9 +240,14 @@ def report_main(args):
     parser.add_argument("--peak-tflops", help="measured peaks per precision, e.g. bf16=91,fp8=181 (default: GPU cache)")
     opts = parser.parse_args(args)
     capture_dir = opts.capture.resolve()
-    report = (opts.out or capture_dir / "report.md").resolve()
     bandwidth, peaks = report_ceilings("analyze", [capture_dir], opts.ceiling_gbps, opts.peak_tflops)
-    print(write_report(capture_dir, report, bandwidth, peaks))
+    parts = split_processes(capture_dir)
+    if parts and opts.out:
+        parser.error(f"{capture_dir} holds {len(parts)} processes, each with its own report: omit --out")
+    for part in parts:
+        print(write_report(part, part / "report.md", bandwidth, peaks))
+    if not parts:
+        print(write_report(capture_dir, (opts.out or capture_dir / "report.md").resolve(), bandwidth, peaks))
 
 
 def main(args):

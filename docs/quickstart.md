@@ -29,6 +29,10 @@ This compiles `capture/libledger.so` against your CUDA toolkit and caches it und
 `~/.cache/ledger/build/` (printing the full path). Pass `--access` (and optionally `--arch <sm>`)
 only if you also need the Compute Sanitizer access tracer.
 
+CUPTI is looked up in the toolkit and, failing that, in pip-installed NVIDIA wheels
+(`site-packages/nvidia/*/{include,lib}`), which is where the official vLLM images keep it. In a
+container, build where the driver is visible (`--gpus ...`): the library links against `libcuda.so.1`.
+
 ## 3. Measure the GPU ceilings once
 
 Make sure **no other process is using the GPU** — `ledger ceilings` checks `nvidia-smi` and refuses
@@ -153,6 +157,20 @@ markers automatically. On a GB10 with vLLM main, Qwen3.8-27B NVFP4 with MTP,
 window of 49 steps.
 Because serving batch size varies from step to step, `run.json` has no fixed `batch` or `steps`, so
 the `Compute` section (which needs `M`) applies only when steps have a known shape.
+
+### More than one GPU
+
+With `--tensor-parallel-size` or `--pipeline-parallel-size` above 1, add
+`VLLM_WORKER_MULTIPROC_METHOD=spawn`. vLLM forks its GPU workers by default, and CUPTI records
+nothing in a process forked from the one where the capture library started; the plugin says so on
+stderr when it happens.
+
+Every worker writes its own files into `out`, and `LEDGER_GRAPH_WINDOW` counts graph launches in
+each worker separately. `ledger report out` then writes one report per worker,
+`out/pid-<pid>/report.md`; `analyze`, `steps`, `perfetto`, `transfers` and `diff` take those
+`pid-<pid>` directories. With pipeline parallelism a worker is stepped for every batch in flight, so
+most of its step markers carry no forward pass: the analysis folds those into the step before them,
+and a step is one forward pass on that worker.
 
 ---
 

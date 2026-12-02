@@ -137,7 +137,25 @@ def module(name):
     return name.rsplit(".", 1)[0]
 
 
+def processes(capture):
+    """Ids of the processes that left kernel records in the capture (one per GPU worker)."""
+    paths = glob.glob(os.path.join(capture, "kernels-*.jsonl"))
+    return sorted(os.path.basename(p)[len("kernels-"):-len(".jsonl")] for p in paths)
+
+
+def single_process(capture):
+    """Records of several processes cannot share one set of books: every process has its own address
+    space, so one's pointers would resolve against another's memory map, and its own GPU, so their
+    kernels would count as overlapping on one device."""
+    pids = processes(capture)
+    if len(pids) > 1:
+        raise SystemExit(f"{capture}: kernel records of {len(pids)} processes ({', '.join(pids)}). Run "
+                         "'ledger report' on it: it writes one report per process under pid-<pid>/, and "
+                         "the other commands take those directories.")
+
+
 def load(capture):
+    single_process(capture)
     regions = []
     for path in glob.glob(os.path.join(capture, "regions-*.json")):
         regions += json.load(open(path))
@@ -220,8 +238,31 @@ def busy_and_gaps(rows):
             cur_e = max(cur_e, r["end"])
     if cur_e is not None:
         busy += cur_e - cur_s
-    span = rows[-1]["end"] - rows[0]["start"] if rows else 0
+    # The last launch to start need not be the last to end: a collective waiting for another GPU, or a
+    # launch on a second stream, can outlast it.
+    span = max(r["end"] for r in rows) - rows[0]["start"] if rows else 0
     return span, busy
+
+
+COLLECTIVE = "ncclDevKernel"  # NCCL's device kernels: one block that moves, or waits for, another GPU's data
+
+
+def is_collective(r):
+    return COLLECTIVE in r["name"]
+
+
+def waiting(rows):
+    """Nanoseconds in which only collectives ran: the GPU is busy by the books, but with a kernel that
+    spins until another rank's data arrives."""
+    events = sorted([(r["start"], 1, is_collective(r)) for r in rows]
+                    + [(r["end"], -1, is_collective(r)) for r in rows])
+    total, active, last = 0, [0, 0], None
+    for t, kind, collective in events:
+        if active[1] and not active[0]:
+            total += t - last
+        active[collective] += kind
+        last = t
+    return total
 
 
 MARKER = "spin_kernel"  # torch.cuda._sleep, launched by examples/vllm_decode.py at the start of each step
@@ -231,18 +272,32 @@ DRAFT = ("speculator.", "drafter.", "spec_decode_model.", "draft.")
 def split_steps(rows):
     """Cut the window at the step markers: (markers, steps), steps a list of row lists without the
     markers. Rows of a step from its first launch streaming a draft-model weight on are marked
-    "draft". Without markers, (None, None)."""
+    "draft". Without markers, (None, None).
+
+    A marker is not always a forward pass. With pipeline parallelism every worker is stepped for every
+    batch in flight, also while the batch is at another stage: such a tick launches a collective or
+    nothing and touches no weight. Its launches join the forward pass before it, and it is not a step."""
     marks = [i for i, r in enumerate(rows) if MARKER in r["name"]]
     if not marks:
         return None, None
-    steps = []
-    for a, b in zip(marks, marks[1:] + [len(rows)]):
-        step = rows[a + 1 : b]
+    spans = [rows[a + 1 : b] for a, b in zip(marks, marks[1:] + [len(rows)])]
+    forward = [any(r["weights"] or r["partial"] for r in span) for span in spans]
+    if not any(forward):  # no memory map to tell by: every marker is a step
+        forward = [True] * len(spans)
+    markers, steps, has_pass = [], [], []
+    for mark, span, is_pass in zip(marks, spans, forward):
+        if steps and not (is_pass and has_pass[-1]):
+            steps[-1].extend(span)
+            has_pass[-1] = has_pass[-1] or is_pass
+        else:
+            markers.append(rows[mark])
+            steps.append(list(span))
+            has_pass.append(is_pass)
+    for step in steps:
         first = next((i for i, r in enumerate(step) if r["weights"] and r["weights"][0]["name"].startswith(DRAFT)), len(step))
         for i, r in enumerate(step):
             r["draft"] = i >= first
-        steps.append(step)
-    return [rows[i] for i in marks], steps
+    return markers, steps
 
 
 def precision(dtype):
@@ -344,10 +399,17 @@ def window_steps(capture):
     return steps
 
 
+def count_steps(capture, step_rows):
+    """Steps in the window for per-step figures: run.json's count, else the forward passes between the
+    step markers (see split_steps), else whatever window_steps can tell."""
+    return load_run(capture).get("steps") or len(step_rows or ()) or window_steps(capture)
+
+
 def report(capture, ceiling, steps, out, peaks=None, sms=None):
     rows, unresolved, n_regions = build(capture, ceiling)
     run = load_run(capture)
     _, step_rows = split_steps(rows)  # marks draft launches
+    steps = steps or count_steps(capture, step_rows)
     rows = [r for r in rows if MARKER not in r["name"]]
     for step in step_rows or [rows]:
         slices = Counter(r["weights"][0]["name"] for r in step if r["weights"])
@@ -375,11 +437,19 @@ def report(capture, ceiling, steps, out, peaks=None, sms=None):
     idle = (span - busy) / steps / 1e6
     if idle >= 1 or idle * 1e6 * steps >= 0.02 * span:
         findings.append((idle, f"the GPU idles {idle:.2f} ms per step between kernels (Step)"))
+    wait = waiting(rows)
+    wait_ms = wait / steps / 1e6
+    if wait_ms >= 0.5:
+        findings.append((wait_ms, f"the GPU waits {wait_ms:.2f} ms per step in collectives with no other kernel "
+                                  "running, for data from another GPU (Collectives)"))
     emit("## Step\n")
     emit("| | per step |\n|---|---|")
     emit(f"| wall time (first launch to last) | {span / steps / 1e6:.2f} ms |")
     emit(f"| GPU busy | {busy / steps / 1e6:.2f} ms |")
     emit(f"| idle between kernels | {(span - busy) / steps / 1e6:.2f} ms ({(span - busy) / span * 100:.1f}%) |")
+    if wait:
+        emit(f"| waiting in collectives (part of busy) | {wait_ms:.2f} ms |")
+        busy -= wait  # the bandwidth below is over the time the GPU computed
     emit(f"| launches | {len(rows) / steps:.0f} |")
     emit(f"| weight bytes streamed | {weight_total / steps / 1e9:.2f} GB |")
     emit(f"| activation bytes of linear layers | {(total_bytes - weight_total) / steps / 1e9:.2f} GB |")
@@ -500,6 +570,7 @@ def report(capture, ceiling, steps, out, peaks=None, sms=None):
         emit("Partial reads (too short to stream the whole tensor, not counted above): "
              + ", ".join(f"`{n}` ×{c / steps:.1f}/step" for n, c in gathered.most_common(5)) + "\n")
 
+    collectives(rows, steps, pretty, emit)
     if sms:
         for alone_ms, name, grid, gbps in underfilled(rows, steps, sms, pretty, emit):
             # A launch streaming near the ceiling loses little to idle SMs; otherwise count their share.
@@ -547,6 +618,26 @@ def alone(rows):
         last = t
 
 
+def collectives(rows, steps, pretty, emit):
+    """NCCL kernels by name: what the worker spent moving data to and from other GPUs. A collective is
+    one block that spins until its peer's data is there, so its time is mostly another rank's: "alone"
+    is the part during which this GPU did nothing else."""
+    groups = defaultdict(list)
+    for r in rows:
+        if is_collective(r):
+            groups[r["name"]].append(r)
+    if not groups:
+        return
+    alone(rows)
+    emit("## Collectives\n")
+    emit("| kernel | launches/step | median us | ms/step | alone ms/step |")
+    emit("|---|---|---|---|---|")
+    for name, rs in sorted(groups.items(), key=lambda kv: -sum(r["alone"] for r in kv[1])):
+        emit(f"| `{short(pretty[name], 60)}` | {len(rs) / steps:.1f} | {statistics.median(r['us'] for r in rs):.1f} | "
+             f"{sum(r['us'] for r in rs) / steps / 1e3:.2f} | {sum(r['alone'] for r in rs) / steps / 1e3:.2f} |")
+    emit("")
+
+
 def underfilled(rows, steps, sms, pretty, emit):
     """Launches with fewer blocks than SMs: whatever their occupancy, some SMs sit idle. That costs a
     compute-bound kernel time; a bandwidth-bound one may still saturate memory with fewer SMs, so read
@@ -554,7 +645,7 @@ def underfilled(rows, steps, sms, pretty, emit):
     alone(rows)
     groups = defaultdict(list)
     for r in rows:
-        if math.prod(r["grid"]) < sms:
+        if math.prod(r["grid"]) < sms and not is_collective(r):  # a collective is one block by design
             groups[(r["name"], r["grid"])].append(r)
     found = sorted(((sum(r["alone"] for r in rs) / steps / 1e3, k, rs) for k, rs in groups.items()), key=lambda x: -x[0])
     found = [f for f in found if f[0] >= 0.05]
@@ -627,8 +718,7 @@ def main():
     ap.add_argument("--sms", type=int, default=None, help="SM count (default: run.json)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
-    steps = a.steps or window_steps(a.capture)
-    report(a.capture, a.ceiling_gbps, steps, a.out, parse_peaks(a.peak_tflops), a.sms)
+    report(a.capture, a.ceiling_gbps, a.steps, a.out, parse_peaks(a.peak_tflops), a.sms)
 
 
 if __name__ == "__main__":

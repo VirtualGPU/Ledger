@@ -481,6 +481,8 @@ void CUPTIAPI buffer_completed(CUcontext, uint32_t, uint8_t* buffer, size_t, siz
 }
 
 void ledger_start() {
+  // CUPTI records nothing in a child forked from here; the pid lets the child notice (ledger/vllm_plugin.py).
+  setenv("LEDGER_INIT_PID", std::to_string(getpid()).c_str(), 1);
   cuptiActivityRegisterCallbacks(buffer_requested, buffer_completed);
   cuptiSubscribe(&g_sub, callback, nullptr);
   const CUpti_CallbackId driver[] = {

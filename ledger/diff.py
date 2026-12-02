@@ -25,9 +25,9 @@ from ledger.steps import load_steps
 def groups(capture, ceiling):
     rows, _, _ = A.build(capture, ceiling)
     run = A.load_run(capture)
-    A.split_steps(rows)
+    _, step_rows = A.split_steps(rows)
     rows = [r for r in rows if A.MARKER not in r["name"]]
-    steps = A.window_steps(capture)
+    steps = A.count_steps(capture, step_rows)
     out = defaultdict(list)
     for r in rows:
         # Only a streamed weight names a group: a small tensor (a scale) can be hit by a stray word, and

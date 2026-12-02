@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Multi-GPU `vllm serve` captures (tensor and pipeline parallelism): `ledger report` writes one report
+  per GPU worker under `pid-<pid>/`, and the analysis refuses to merge the records of several
+  processes into one set of books. Step markers of pipeline ticks without a forward pass are folded
+  into the step before them, NCCL collectives get their own `## Collectives` section and a
+  `waiting in collectives` row instead of counting as underfilled launches, and the plugin warns when
+  a worker was forked and will record nothing (`VLLM_WORKER_MULTIPROC_METHOD=spawn`).
+- `ledger build` finds CUPTI in pip-installed NVIDIA wheels and links `libcupti.so.<N>` and
+  `libcuda.so.1` by file name, so it works inside the official vLLM images.
+- Fixed: the vLLM memory-map export failed on models with `ReplicatedLinear` layers (no
+  per-partition widths); the per-step idle time went negative when a kernel outlasted the last one to
+  start.
 - `ledger ceilings --from-profile <VirtualGPU profile JSON> [--device <name>]` caches the bandwidth
   and bf16 compute ceilings from a VirtualGPU GPU profile, so captures can be analyzed without the
   GPU (and Ascend captures without hand-entered ceilings).

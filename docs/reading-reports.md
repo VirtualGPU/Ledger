@@ -57,6 +57,10 @@ Summarizes one step across the capture window:
   is the gap between kernels inside the window. On GB10 Qwen3.8-27B (batch 1), wall time is
   120.88 ms, GPU busy is 120.52 ms, and idle between kernels is 0.36 ms (0.3%). When idle is under
   a percent, fusing kernels solely to eliminate launch gaps buys almost nothing.
+- **waiting in collectives (part of busy)**: shown for multi-GPU workers. The time in which the only
+  kernels running were NCCL collectives, which occupy one block and spin until another GPU's data
+  arrives. It is counted in GPU busy, but it is another rank's time; the effective bandwidth below
+  is taken over GPU busy without it.
 - **weight bytes streamed / effective bandwidth / floor at ceiling**: `floor = weight bytes / ceiling`.
   In the same capture, 25.47 GB at 252 GB/s gives a 101.08 ms floor against 120.52 ms GPU busy
   (211 GB/s, 84% of ceiling). The gap between GPU busy and the floor is the maximum time you could
@@ -121,10 +125,20 @@ Beneath the table, **Partial reads** lists tensors referenced by launches too sh
 the whole weight even at 1.3× the ceiling (such as `embed_tokens`, which gathers a few rows rather
 than streaming the matrix). These are excluded from the byte totals.
 
+### `## Collectives`
+
+Shown when the worker launched NCCL kernels (tensor or pipeline parallelism). One row per collective:
+launches per step, median duration, total `ms/step` and **alone ms/step**, the part during which
+this GPU ran nothing else. A long `Broadcast` or `SendRecv` with nearly all of its time alone is
+typically a worker waiting for another stage of the pipeline; the all-reduces of tensor parallelism
+are short and mostly overlap other work. The `waiting in collectives` row of `## Step` is the time
+in which only collectives ran. Speeding this worker's kernels up does not shorten it.
+
 ### `## Launches with fewer blocks than SMs`
 
 Shown when the SM count is known (`run.json` or `--sms`). Any kernel with `prod(grid) < SMs` leaves
-SMs idle, but only costs the step when no other kernel runs beside it.
+SMs idle, but only costs the step when no other kernel runs beside it. Collectives are one block by
+design and are listed in their own section instead.
 
 Read **alone ms/step** first (the table drops groups below 0.05 ms/step of alone time). A kernel on
 a parallel CUDA graph branch can have a large total `ms/step` while its `alone ms/step` is near

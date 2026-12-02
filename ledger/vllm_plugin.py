@@ -8,6 +8,10 @@ of each step so the analysis can cut the window into steps. Without LEDGER_OUT i
     LEDGER_OUT=out LEDGER_GRAPH_WINDOW=<skip>:<take> LD_PRELOAD=<ledger>/capture/libledger.so \\
         vllm serve <model> ...
 
+With more than one GPU, vLLM forks its workers by default and a forked worker records nothing (CUPTI's
+threads do not survive fork()): set VLLM_WORKER_MULTIPROC_METHOD=spawn. Each worker then writes its own
+files, and `ledger report` writes one report per worker.
+
 The window is counted in graph launches (LEDGER_GRAPH_WINDOW); send load while it is open. run.json
 has no fixed batch or step count here: the analysis counts steps from the markers, and the batch of a
 serving step varies, so the compute section (which needs M) only fits steps of a known shape.
@@ -16,6 +20,7 @@ serving step varies, so the compute section (which needs M) only fits steps of a
 import functools
 import json
 import os
+import sys
 
 
 def register():
@@ -27,6 +32,10 @@ def register():
     if getattr(Worker, "_ledger_patched", False):  # plugins can load more than once per process
         return
     Worker._ledger_patched = True
+    started = os.environ.get("LEDGER_INIT_PID")  # set by the capture library where it started CUPTI
+    if started and started != str(os.getpid()):
+        print(f"ledger: worker {os.getpid()} was forked from {started}, where the capture library started, and "
+              "will record nothing: set VLLM_WORKER_MULTIPROC_METHOD=spawn", file=sys.stderr)
     warm_up, execute = Worker.compile_or_warm_up_model, Worker.execute_model
 
     @functools.wraps(warm_up)

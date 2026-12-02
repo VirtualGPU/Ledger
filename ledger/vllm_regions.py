@@ -10,6 +10,14 @@ import os
 from pathlib import Path
 
 
+def linear_widths(layer):
+    """Input and output width of this rank's slice of a linear layer. A layer that is not split across
+    ranks (ReplicatedLinear) only has its full widths."""
+    k = getattr(layer, "input_size_per_partition", None) or getattr(layer, "input_size", None)
+    n = getattr(layer, "output_size_per_partition", None) or getattr(layer, "output_size", None)
+    return k, n
+
+
 def dump_regions(worker, out_dir):
     import torch
 
@@ -57,7 +65,9 @@ def dump_regions(worker, out_dir):
     widths = {}
     for mod_name, mod in model.named_modules():
         if isinstance(mod, LinearBase):
-            k, n = mod.input_size_per_partition, mod.output_size_per_partition
+            k, n = linear_widths(mod)
+            if not (k and n):
+                continue
             for p_name, _ in mod.named_parameters(recurse=False):
                 widths[f"{mod_name}.{p_name}" if mod_name else p_name] = (k, n)
     for r in regions:
