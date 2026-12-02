@@ -203,6 +203,7 @@ def build(capture, ceiling):
                 "weight_bytes": 0 if partial else nbytes,
                 "partial": [w["name"] for w in streamed] if partial else [],
                 "caches": [mem.regions[i]["name"] for i in hits if mem.regions[i]["kind"] == "cache"],
+                "cache_max_bytes": max((mem.regions[i]["size"] for i in hits if mem.regions[i]["kind"] == "cache"), default=0),
             }
         )
     return rows, unresolved, len(mem.regions)
@@ -266,7 +267,7 @@ def gemm_flops(r, run):
     w = r["weights"][0]
     cls, per_byte = precision(w["dtype"])
     elements = math.prod(w["shape"]) * per_byte
-    batch, prefill = run.get("batch", 1), run.get("prefill", 0)
+    batch, prefill = run.get("batch", 1), run.get("prefill", 0) or run.get("tokens", 0)
     sampled = "lm_head" in w["name"]
     if prefill:
         m = batch if sampled else round(prefill / r.get("slices", 1))
@@ -427,9 +428,18 @@ def report(capture, ceiling, steps, out, peaks=None, sms=None):
         if len(subs) < 2:
             continue
         stats = {g: statistics.median(r["us"] for r in rs) for g, rs in subs.items()}
+        # Skip cross-module comparisons whose largest touched activation buffer differs by >1.5x
+        # (e.g. DiT main blocks with M=5056 vs text refiner blocks with M=512 sharing weight shapes).
+        act_sizes = {
+            g: statistics.median(r.get("cache_max_bytes", 0) for r in rs)
+            for g, rs in subs.items()
+        }
         fast = min(stats, key=stats.get)
         for g, t in sorted(stats.items(), key=lambda x: -x[1]):
             if g == fast or t < stats[fast] * 1.15:
+                continue
+            a_g, a_f = act_sizes[g], act_sizes[fast]
+            if a_g > 0 and a_f > 0 and max(a_g, a_f) > 1.5 * min(a_g, a_f):
                 continue
             found = True
             extra = (t - stats[fast]) * len(subs[g]) / steps / 1e3

@@ -23,6 +23,7 @@ COMMANDS = {
     "perturb-plan": "Generate replay perturbation experiments",
     "perturb-report": "Report results of perturbation experiments",
     "sibyl-regions": "Convert a Sibyl recording's memory map",
+    "sibyl-audit": "Audit Sibyl Omni/DiT recorded plans for dead memory, unused declarations, and glue ops",
     "ascend-import": "Convert Ascend CANN msprof + aclGraph traces into a Ledger capture",
     "build": "Build the CUDA capture libraries",
     "ceilings": "Measure and cache a GPU's bandwidth and compute ceilings",
