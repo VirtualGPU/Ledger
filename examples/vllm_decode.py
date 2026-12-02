@@ -87,6 +87,9 @@ def main():
     own.add_argument("--warmup", type=int, default=8)
     own.add_argument("--prompt-tokens", type=int, default=0, help="prompt length of every request")
     own.add_argument("--prefill", type=int, default=0, help="time one step prefilling an N-token prompt")
+    own.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (0 = greedy)")
+    own.add_argument("--top-p", type=float, default=1.0, help="nucleus sampling top_p")
+    own.add_argument("--seed", type=int, default=0, help="sampling RNG seed")
     own.add_argument("--nvml-ms", type=float, default=10, help="NVML sampling period; 0 turns it off")
     split = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
     opts = own.parse_args(sys.argv[1:split])
@@ -94,7 +97,13 @@ def main():
     args = EngineArgs.from_cli_args(parser.parse_args(sys.argv[split + 1 :]))
     llm = LLM(**{f.name: getattr(args, f.name) for f in dataclasses.fields(args)})
 
-    params = SamplingParams(max_tokens=8 * (opts.steps + opts.warmup) + 64, ignore_eos=True, temperature=0)
+    params = SamplingParams(
+        max_tokens=8 * (opts.steps + opts.warmup) + 64,
+        ignore_eos=True,
+        temperature=opts.temperature,
+        top_p=opts.top_p,
+        seed=opts.seed,
+    )
     llm.generate([PROMPT], SamplingParams(max_tokens=16, ignore_eos=True))  # compile / capture warm-up
     out_dir = os.environ.get("LEDGER_OUT", "ledger-out")
     os.makedirs(out_dir, exist_ok=True)
@@ -117,7 +126,11 @@ def main():
     for _ in range(opts.warmup):
         step()
     if opts.prefill:
-        eng.add_request("ledger-prefill", token_prompt(llm, opts.prefill), SamplingParams(max_tokens=1, temperature=0))
+        eng.add_request(
+            "ledger-prefill",
+            token_prompt(llm, opts.prefill),
+            SamplingParams(max_tokens=1, temperature=opts.temperature, top_p=opts.top_p, seed=opts.seed),
+        )
     sampler = Sampler(opts.nvml_ms / 1e3)
     records = []
     torch.cuda.synchronize()
@@ -142,7 +155,8 @@ def main():
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     run = {"steps": opts.steps, "batch": opts.batch, "ms_per_step": round(ms, 3),
            "draft_tokens": getattr(spec, "num_speculative_tokens", 0) or 0, "prefill": opts.prefill,
-           "prompt_tokens": opts.prompt_tokens, "sms": props.multi_processor_count, "device": props.name}
+           "prompt_tokens": opts.prompt_tokens, "temperature": opts.temperature, "top_p": opts.top_p,
+           "sms": props.multi_processor_count, "device": props.name}
     with open(os.path.join(out_dir, "run.json"), "w") as f:
         json.dump(run, f)
     with open(os.path.join(out_dir, "steps.jsonl"), "w") as f:

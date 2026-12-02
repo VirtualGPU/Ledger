@@ -320,6 +320,8 @@ def import_capture(
     batch=1,
     draft_tokens=0,
     prefill=0,
+    temperature=None,
+    top_p=None,
 ):
     """Convert an Ascend msprof export into a standard Ledger capture directory."""
     op_csv = _find_csv(source, "op_summary")
@@ -390,6 +392,10 @@ def import_capture(
         "prefill": prefill,
         "sms": sms,
     }
+    if temperature is not None:
+        run_meta["temperature"] = temperature
+    if top_p is not None:
+        run_meta["top_p"] = top_p
     with open(os.path.join(out_dir, "run.json"), "w") as f:
         json.dump(run_meta, f, indent=2)
         f.write("\n")
@@ -434,6 +440,8 @@ def main():
     ap.add_argument("--batch", type=int, default=1, help="batch size in run.json")
     ap.add_argument("--draft-tokens", type=int, default=0, help="speculative draft tokens per request")
     ap.add_argument("--prefill", type=int, default=0, help="prefill token count (0 for decode)")
+    ap.add_argument("--temperature", type=float, default=None, help="configured sampling temperature written to run.json")
+    ap.add_argument("--top-p", type=float, default=None, help="configured sampling top_p written to run.json")
     a = ap.parse_args()
     summary = import_capture(
         a.source,
@@ -450,6 +458,8 @@ def main():
         batch=a.batch,
         draft_tokens=a.draft_tokens,
         prefill=a.prefill,
+        temperature=a.temperature,
+        top_p=a.top_p,
     )
     print(
         f"{summary['kernels']} kernels ({summary['matched_nodes']} with aclGraph params), "
